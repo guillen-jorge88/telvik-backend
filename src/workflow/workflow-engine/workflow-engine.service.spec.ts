@@ -89,6 +89,21 @@ describe('WorkflowEngineService', () => {
     expect(engine.getInstance(instance.id).currentState).toBe('APPROVED');
   });
 
+  it('debe bloquear SUBMIT si un campo llega con un tipo distinto al de StepFieldSchema', () => {
+    const instance = engine.createInstance(APPROVAL_REQUEST_FLOW.id);
+
+    /* Enviamos `amount` como string ("250") cuando el esquema pide `number`. */
+    expect(() =>
+      engine.dispatch(instance.id, 'SUBMIT', {
+        title: 'Compra de micrófono',
+        amount: '250',
+      }),
+    ).toThrow(BadRequestException);
+
+    /* La instancia no debe cambiar de estado si la validación falla. */
+    expect(engine.getInstance(instance.id).currentState).toBe('DRAFT');
+  });
+
   it('debe bloquear SUBMIT si faltan campos obligatorios o si el monto no es mayor que 0', () => {
     const instance = engine.createInstance(APPROVAL_REQUEST_FLOW.id);
 

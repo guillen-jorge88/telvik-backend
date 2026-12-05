@@ -5,6 +5,7 @@ import {
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import {
+  StepFieldSchema,
   WorkflowDefinition,
   WorkflowEventName,
   WorkflowTransitionRule,
@@ -13,9 +14,9 @@ import { WorkflowInstance } from '../models/workflow-instance.model.js';
 import { TransitionLog } from '../models/transition-log.model.js';
 
 export interface TransitionEvaluation {
-  allowed: boolean; // true si puede avanzar, false si algo lo bloquea
-  reason?: string; // Explicación legible del porqué se bloqueó
-  rule?: WorkflowTransitionRule; // Regla encontrada si existía una transición válida
+  allowed: boolean; // Indica si la transición puede ejecutarse
+  reason?: string; // Motivo del bloqueo si `allowed` es `false`
+  rule?: WorkflowTransitionRule; // Regla de transición encontrada
 }
 
 /**
@@ -135,6 +136,62 @@ export class WorkflowEngineService {
   }
 
   /**
+   * Comprueba si un valor coincide con el tipo declarado en `StepFieldSchema`.
+   * @param field Esquema del campo a validar.
+   * @param value Valor recibido en el payload para ese campo.
+   * @returns `true` si el tipo es válido, `false` si no coincide.
+   */
+  private isValidFieldType(field: StepFieldSchema, value: unknown): boolean {
+    switch (field.type) {
+      case 'text':
+        return typeof value === 'string';
+      case 'number':
+        /* En JS `typeof NaN` es `'number'`, por eso verificamos `!Number.isNaN`. */
+        return typeof value === 'number' && !Number.isNaN(value);
+      case 'boolean':
+        return typeof value === 'boolean';
+      case 'select':
+        if (field.options?.length) {
+          return field.options.includes(String(value));
+        }
+        return typeof value === 'string' || typeof value === 'number';
+      default:
+        return true;
+    }
+  }
+
+  /**
+   * Valida los tipos de los campos enviados en `payload` contra el esquema del estado actual.
+   * @param schema Lista de campos esperados para el estado actual.
+   * @param payload Objeto con los datos enviados en el evento.
+   * @returns Lista de mensajes de error por cada campo con tipo inválido.
+   */
+  private validatePayloadTypes(
+    schema: StepFieldSchema[],
+    payload: Record<string, unknown>,
+  ): string[] {
+    const errors: string[] = [];
+
+    for (const field of schema) {
+      /* Solo validamos el tipo si el campo viene presente y no es nulo/indefinido. */
+      if (
+        Object.prototype.hasOwnProperty.call(payload, field.name) &&
+        payload[field.name] !== undefined &&
+        payload[field.name] !== null
+      ) {
+        const value = payload[field.name];
+        if (!this.isValidFieldType(field, value)) {
+          errors.push(
+            `El campo "${field.name}" debe ser de tipo "${field.type}".`,
+          );
+        }
+      }
+    }
+
+    return errors;
+  }
+
+  /**
    * Verifica si un evento puede ejecutarse en la instancia sin cambiar todavía su estado.
    * @param instanceId Identificador único de la instancia.
    * @param event Nombre del evento a evaluar.
@@ -166,6 +223,17 @@ export class WorkflowEngineService {
       return {
         allowed: false,
         reason: `El evento "${event}" no es válido desde el estado "${instance.currentState}".`,
+      };
+    }
+
+    /* Validamos que los campos presentes en `payload` cumplan el tipo de `stepSchemas`. */
+    const stepSchema = definition.stepSchemas?.[instance.currentState] ?? [];
+    const typeErrors = this.validatePayloadTypes(stepSchema, payload);
+    if (typeErrors.length > 0) {
+      return {
+        allowed: false,
+        reason: typeErrors.join(' '),
+        rule,
       };
     }
 
