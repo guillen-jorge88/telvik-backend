@@ -30,6 +30,7 @@ export interface WorkflowDefinition {
   name: string; // Nombre legible del flujo
   version: number; // Versión del flujo
   initialState: WorkflowStateName; // Estado inicial al crear una instancia
+  finalStates?: string[]; // Lista opcional de estados en los que el flujo se considera terminado.
   states: WorkflowStateName[]; // Todos los estados válidos del flujo
   transitions: WorkflowTransitionRule[]; // Transiciones permitidas
   stepSchemas?: Record<WorkflowStateName, StepFieldSchema[]>; // Campos por estado

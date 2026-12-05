@@ -88,6 +88,23 @@ export class WorkflowEngineService {
     return definition.stepSchemas?.[instance.currentState] ?? [];
   }
 
+  // Helper interno: determina si el estado actual ya es un estado final.
+  // Es final si está listado en `definition.finalStates` o si no tiene transiciones de salida.
+  private isFinalState(
+    definition: WorkflowDefinition,
+    stateName: string,
+  ): boolean {
+    const declaredFinalStates = definition.finalStates ?? [];
+    if (declaredFinalStates.includes(stateName)) {
+      return true;
+    }
+
+    const hasOutgoingTransitions = definition.transitions.some(
+      (t) => t.from === stateName,
+    );
+    return !hasOutgoingTransitions;
+  }
+
   // Verifica si un evento puede ejecutarse en la instancia sin cambiar todavía su estado.
   evaluateTransition(
     instanceId: string,
@@ -96,6 +113,14 @@ export class WorkflowEngineService {
   ): TransitionEvaluation {
     const instance = this.getInstance(instanceId);
     const definition = this.getDefinition(instance.definitionId);
+
+    // 0. Si el estado actual ya es final, bloqueamos cualquier evento nuevo.
+    if (this.isFinalState(definition, instance.currentState)) {
+      return {
+        allowed: false,
+        reason: `La instancia "${instance.id}" está en el estado final "${instance.currentState}" y no acepta más eventos (como "${event}").`,
+      };
+    }
 
     // 1. Buscamos si existe una transición que parta del estado actual y responda a este evento.
     const rule = definition.transitions.find(

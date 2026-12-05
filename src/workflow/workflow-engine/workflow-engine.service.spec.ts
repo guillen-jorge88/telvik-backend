@@ -9,6 +9,8 @@ describe('WorkflowEngineService', () => {
   let engine: WorkflowEngineService;
 
   beforeEach(async () => {
+    // Armamos un módulo de prueba limpio antes de cada "it(...)" para que
+    // las instancias o registros de un test no contaminen a los demás.
     const moduleRef = await Test.createTestingModule({
       providers: [WorkflowEngineService],
     }).compile();
@@ -16,7 +18,6 @@ describe('WorkflowEngineService', () => {
     engine = moduleRef.get<WorkflowEngineService>(WorkflowEngineService);
     engine.registerDefinition(APPROVAL_REQUEST_FLOW);
   });
-
 
   it('debe crear una instancia en DRAFT y devolver el esquema de campos del paso', () => {
     const instance = engine.createInstance(APPROVAL_REQUEST_FLOW.id);
@@ -61,6 +62,29 @@ describe('WorkflowEngineService', () => {
     });
   });
 
+  it('debe bloquear eventos adicionales cuando la instancia ya está en un estado final', () => {
+    const instance = engine.createInstance(APPROVAL_REQUEST_FLOW.id);
+
+    // Llevamos la instancia hasta APPROVED (un estado final).
+    engine.dispatch(instance.id, 'SUBMIT', {
+      title: 'Compra de licencia',
+      amount: 150,
+    });
+    engine.dispatch(instance.id, 'APPROVE', {
+      reviewer: 'Ana Pérez',
+    });
+
+    // Como ya terminó el flujo, intentar despachar otro evento debe lanzar BadRequestException.
+    expect(() =>
+      engine.dispatch(instance.id, 'REJECT', {
+        reviewer: 'Carlos López',
+      }),
+    ).toThrow(BadRequestException);
+
+    // Confirmamos además que la instancia se mantuvo en APPROVED.
+    expect(engine.getInstance(instance.id).currentState).toBe('APPROVED');
+  });
+
   it('debe bloquear SUBMIT si faltan campos obligatorios o si el monto no es mayor que 0', () => {
     const instance = engine.createInstance(APPROVAL_REQUEST_FLOW.id);
 
@@ -90,6 +114,8 @@ describe('WorkflowEngineService', () => {
   });
 
   it('debe lanzar NotFoundException si la instancia no existe', () => {
-    expect(() => engine.getInstance('id-inexistente')).toThrow(NotFoundException);
+    expect(() => engine.getInstance('id-inexistente')).toThrow(
+      NotFoundException,
+    );
   });
 });

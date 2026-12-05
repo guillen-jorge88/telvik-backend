@@ -7,6 +7,7 @@ export const APPROVAL_REQUEST_FLOW: WorkflowDefinition = {
   name: 'Solicitud de Aprobación',
   version: 1,
   initialState: 'DRAFT', // Todo trámite nuevo arranca en borrador
+  finalStates: ['APPROVED', 'REJECTED'], // Una vez aprobada o rechazada, la solicitud no debería seguir moviéndose.
   states: ['DRAFT', 'SUBMITTED', 'APPROVED', 'REJECTED'],
 
   // Lista de reglas: de qué estado salimos, con qué evento y a qué estado llegamos.
