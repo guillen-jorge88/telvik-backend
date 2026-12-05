@@ -5,12 +5,17 @@ import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { WorkflowEngineService } from './workflow-engine.service.js';
 import { APPROVAL_REQUEST_FLOW } from '../flows/approval-request.flow.js';
 
+/**
+ * Suite de pruebas unitarias para verificar el comportamiento del motor de flujos.
+ */
 describe('WorkflowEngineService', () => {
   let engine: WorkflowEngineService;
 
   beforeEach(async () => {
-    // Armamos un módulo de prueba limpio antes de cada "it(...)" para que
-    // las instancias o registros de un test no contaminen a los demás.
+    /*
+     * Armamos un módulo de prueba limpio antes de cada "it(...)" para que
+     * las instancias o registros de un test no contaminen a los demás.
+     */
     const moduleRef = await Test.createTestingModule({
       providers: [WorkflowEngineService],
     }).compile();
@@ -22,7 +27,6 @@ describe('WorkflowEngineService', () => {
   it('debe crear una instancia en DRAFT y devolver el esquema de campos del paso', () => {
     const instance = engine.createInstance(APPROVAL_REQUEST_FLOW.id);
 
-    // "expect" afirma lo que esperamos que ocurra; si no coincide, Vitest marca fallo.
     expect(instance.currentState).toBe('DRAFT');
     expect(instance.definitionId).toBe('approval-request');
 
@@ -33,7 +37,7 @@ describe('WorkflowEngineService', () => {
   it('debe completar el flujo DRAFT -> SUBMITTED -> APPROVED y registrar el historial', () => {
     const instance = engine.createInstance(APPROVAL_REQUEST_FLOW.id);
 
-    // 1. Enviamos la solicitud con título y monto válido (> 0).
+    /* 1. Enviamos la solicitud con título y monto válido (> 0). */
     const afterSubmit = engine.dispatch(instance.id, 'SUBMIT', {
       title: 'Compra de licencia',
       amount: 150,
@@ -41,13 +45,13 @@ describe('WorkflowEngineService', () => {
     expect(afterSubmit.instance.currentState).toBe('SUBMITTED');
     expect(afterSubmit.instance.context.title).toBe('Compra de licencia');
 
-    // 2. Aprobamos la solicitud indicando quién revisó.
+    /* 2. Aprobamos la solicitud indicando quién revisó. */
     const afterApprove = engine.dispatch(instance.id, 'APPROVE', {
       reviewer: 'Ana Pérez',
     });
     expect(afterApprove.instance.currentState).toBe('APPROVED');
 
-    // 3. Verificamos que la bitácora guardó ambos movimientos en orden.
+    /* 3. Verificamos que la bitácora guardó ambos movimientos en orden. */
     const history = engine.getHistory(instance.id);
     expect(history).toHaveLength(2);
     expect(history[0]).toMatchObject({
@@ -65,7 +69,7 @@ describe('WorkflowEngineService', () => {
   it('debe bloquear eventos adicionales cuando la instancia ya está en un estado final', () => {
     const instance = engine.createInstance(APPROVAL_REQUEST_FLOW.id);
 
-    // Llevamos la instancia hasta APPROVED (un estado final).
+    /* Llevamos la instancia hasta APPROVED (un estado final). */
     engine.dispatch(instance.id, 'SUBMIT', {
       title: 'Compra de licencia',
       amount: 150,
@@ -74,28 +78,28 @@ describe('WorkflowEngineService', () => {
       reviewer: 'Ana Pérez',
     });
 
-    // Como ya terminó el flujo, intentar despachar otro evento debe lanzar BadRequestException.
+    /* Como ya terminó el flujo, intentar despachar otro evento debe lanzar BadRequestException. */
     expect(() =>
       engine.dispatch(instance.id, 'REJECT', {
         reviewer: 'Carlos López',
       }),
     ).toThrow(BadRequestException);
 
-    // Confirmamos además que la instancia se mantuvo en APPROVED.
+    /* Confirmamos además que la instancia se mantuvo en APPROVED. */
     expect(engine.getInstance(instance.id).currentState).toBe('APPROVED');
   });
 
   it('debe bloquear SUBMIT si faltan campos obligatorios o si el monto no es mayor que 0', () => {
     const instance = engine.createInstance(APPROVAL_REQUEST_FLOW.id);
 
-    // Falta "amount" -> debe lanzar BadRequestException.
+    /* Falta "amount" -> debe lanzar BadRequestException. */
     expect(() =>
       engine.dispatch(instance.id, 'SUBMIT', {
         title: 'Solicitud incompleta',
       }),
     ).toThrow(BadRequestException);
 
-    // Monto en 0 -> falla la regla "guard" -> debe lanzar BadRequestException.
+    /* Monto en 0 -> falla la regla "guard" -> debe lanzar BadRequestException. */
     expect(() =>
       engine.dispatch(instance.id, 'SUBMIT', {
         title: 'Monto inválido',
@@ -107,7 +111,7 @@ describe('WorkflowEngineService', () => {
   it('debe rechazar un evento no permitido en el estado actual', () => {
     const instance = engine.createInstance(APPROVAL_REQUEST_FLOW.id);
 
-    // Estando en DRAFT no se puede ejecutar APPROVE directamente.
+    /* Estando en DRAFT no se puede ejecutar APPROVE directamente. */
     expect(() =>
       engine.dispatch(instance.id, 'APPROVE', { reviewer: 'Admin' }),
     ).toThrow(BadRequestException);

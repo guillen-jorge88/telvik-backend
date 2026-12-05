@@ -1,10 +1,10 @@
-// En proyectos con ESM (ES Modules) y TypeScript moderno, al importar archivos
-// locales relativos se suele escribir la extensión ".js" aunque el archivo sea ".ts".
 import { WorkflowStateName } from './workflow-definition.model.js';
 
-// Record<string, unknown> significa "un objeto con llaves de texto y valores de tipo desconocido".
-// Usamos "unknown" en vez de "any" porque obliga a validar o convertir el dato antes de usarlo,
-// lo cual es más seguro que usar "any" a ciegas.
+/*
+ * Record<string, unknown> significa "un objeto con llaves de texto y valores de tipo desconocido".
+ * Usamos "unknown" en vez de "any" porque obliga a validar o convertir el dato antes de usarlo,
+ * lo cual es más seguro que usar "any" a ciegas.
+ */
 export interface WorkflowInstance {
   id: string; // ID único de esta ejecución/trámite (ej. un UUID)
   definitionId: string; // A qué definición pertenece esta instancia
