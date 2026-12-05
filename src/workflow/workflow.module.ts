@@ -3,6 +3,7 @@ import { MongooseModule } from '@nestjs/mongoose';
 import { WorkflowEngineService } from './workflow-engine/workflow-engine.service.js';
 import { WorkflowController } from './workflow.controller.js';
 import { APPROVAL_REQUEST_FLOW } from './flows/approval-request.flow.js';
+import { SUPPORT_TICKET_FLOW } from './flows/support-ticket.flow.js';
 import {
   WorkflowInstanceSchema,
   WorkflowInstanceSchemaEntity,
@@ -14,6 +15,7 @@ import {
 
 @Module({
   imports: [
+    /* Registramos los modelos de Mongoose para instancias y bitácora de transiciones. */
     MongooseModule.forFeature([
       {
         name: WorkflowInstanceSchemaEntity.name,
@@ -38,5 +40,6 @@ export class WorkflowModule implements OnModuleInit {
    */
   onModuleInit(): void {
     this.workflowEngine.registerDefinition(APPROVAL_REQUEST_FLOW);
+    this.workflowEngine.registerDefinition(SUPPORT_TICKET_FLOW);
   }
 }
