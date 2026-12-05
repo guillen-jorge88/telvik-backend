@@ -1,0 +1,9 @@
+# Dependencias y compilación
+/node_modules
+/dist
+*.tsbuildinfo
+
+# Variables de entorno / secretos
+.env
+.env.*
+!.env.example
