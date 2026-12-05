@@ -3,6 +3,8 @@ import {
   NotFoundException,
   BadRequestException,
 } from '@nestjs/common';
+import { InjectModel } from '@nestjs/mongoose';
+import { Model } from 'mongoose';
 import { randomUUID } from 'node:crypto';
 import {
   StepFieldSchema,
@@ -12,32 +14,110 @@ import {
 } from '../models/workflow-definition.model.js';
 import { WorkflowInstance } from '../models/workflow-instance.model.js';
 import { TransitionLog } from '../models/transition-log.model.js';
+import {
+  WorkflowInstanceDocument,
+  WorkflowInstanceSchemaEntity,
+} from '../schemas/workflow-instance.schema.js';
+import {
+  TransitionLogDocument,
+  TransitionLogSchemaEntity,
+} from '../schemas/transition-log.schema.js';
 
 export interface TransitionEvaluation {
-  allowed: boolean; // Indica si la transición puede ejecutarse
-  reason?: string; // Motivo del bloqueo si `allowed` es `false`
-  rule?: WorkflowTransitionRule; // Regla de transición encontrada
+  allowed: boolean; // Indica si la transición cumple todas las validaciones
+  reason?: string; // Detalle del motivo si `allowed` es `false`
+  rule?: WorkflowTransitionRule; // Regla coincidente encontrada en la definición
 }
 
 /**
- * Servicio central del motor de flujos en memoria que gestiona definiciones,
- * instancias, esquemas por paso, evaluación de transiciones y bitácora de historial.
+ * Motor de flujos respaldado por MongoDB mediante Mongoose:
+ * mantiene definiciones de flujo en memoria, persiste instancias en `workflow_instances`,
+ * valida esquemas/reglas/guardas y registra la bitácora en `transition_logs`.
  */
 @Injectable()
 export class WorkflowEngineService {
-  /*
-   * "Map" es como un diccionario rápido: guardamos definiciones por su id (ej. "approval-request")
-   * e instancias por su id único.
-   */
+  /* Diccionario en memoria con las definiciones registradas (ej. "approval-request"). */
   private readonly definitions = new Map<string, WorkflowDefinition>();
-  private readonly instances = new Map<string, WorkflowInstance>();
 
-  /* Arreglo en memoria que actúa como bitácora de cada transición exitosa. */
-  private readonly logs: TransitionLog[] = [];
+  constructor(
+    @InjectModel(WorkflowInstanceSchemaEntity.name)
+    private readonly instanceModel: Model<WorkflowInstanceDocument>,
+    @InjectModel(TransitionLogSchemaEntity.name)
+    private readonly logModel: Model<TransitionLogDocument>,
+  ) {}
 
   /**
-   * Registra o reemplaza una plantilla de flujo para poder crear instancias de ella.
-   * @param definition Plantilla completa de flujo a registrar.
+   * Normaliza un documento de `workflow_instances` al contrato `WorkflowInstance`.
+   * @param doc Documento recuperado o guardado por Mongoose.
+   * @returns Objeto `WorkflowInstance` con fechas serializadas en ISO 8601.
+   */
+  private toWorkflowInstance(doc: WorkflowInstanceDocument): WorkflowInstance {
+    const raw = doc.toObject() as {
+      _id: string;
+      definitionId: string;
+      definitionVersion: number;
+      currentState: string;
+      context?: Record<string, unknown>;
+      createdAt?: Date | string;
+      updatedAt?: Date | string;
+    };
+
+    const createdAtIso =
+      raw.createdAt instanceof Date
+        ? raw.createdAt.toISOString()
+        : (raw.createdAt ?? new Date().toISOString());
+    const updatedAtIso =
+      raw.updatedAt instanceof Date
+        ? raw.updatedAt.toISOString()
+        : (raw.updatedAt ?? createdAtIso);
+
+    return {
+      id: String(raw._id),
+      definitionId: raw.definitionId,
+      definitionVersion: raw.definitionVersion,
+      currentState: raw.currentState,
+      context: raw.context ?? {},
+      createdAt: createdAtIso,
+      updatedAt: updatedAtIso,
+    };
+  }
+
+  /**
+   * Normaliza un documento de `transition_logs` al contrato `TransitionLog`.
+   * @param doc Documento de auditoría recuperado o creado por Mongoose.
+   * @returns Objeto `TransitionLog` con `timestamp` en formato ISO 8601.
+   */
+  private toTransitionLog(doc: TransitionLogDocument): TransitionLog {
+    const raw = doc.toObject() as {
+      _id?: string;
+      id?: string;
+      instanceId: string;
+      fromState: string;
+      toState: string;
+      event: string;
+      payload?: Record<string, unknown>;
+      timestamp?: Date | string;
+    };
+
+    const timestampIso =
+      raw.timestamp instanceof Date
+        ? raw.timestamp.toISOString()
+        : (raw.timestamp ?? new Date().toISOString());
+
+    return {
+      id: String(raw.id ?? raw._id ?? randomUUID()),
+      instanceId: raw.instanceId,
+      fromState: raw.fromState,
+      toState: raw.toState,
+      event: raw.event,
+      payload: raw.payload ?? {},
+      timestamp: timestampIso,
+    };
+  }
+
+  /**
+   * Registra o reemplaza una definición de flujo en el motor.
+   * @param definition Plantilla completa del flujo.
    * @returns La definición registrada.
    */
   registerDefinition(definition: WorkflowDefinition): WorkflowDefinition {
@@ -46,7 +126,7 @@ export class WorkflowEngineService {
   }
 
   /**
-   * Busca una definición por id y lanza 404 si no existe.
+   * Busca una definición por su identificador y lanza 404 si no existe.
    * @param definitionId Identificador único de la definición.
    * @returns La definición encontrada.
    */
@@ -61,64 +141,72 @@ export class WorkflowEngineService {
   }
 
   /**
-   * Crea una nueva ejecución (instancia) a partir de una definición registrada.
+   * Crea una nueva instancia en su estado inicial y la guarda en MongoDB.
    * @param definitionId Identificador de la definición de flujo.
-   * @param initialContext Datos iniciales opcionales para la instancia.
-   * @returns La instancia recién creada en su estado inicial.
+   * @param initialContext Datos iniciales opcionales para el contexto.
+   * @returns La instancia creada y persistida.
    */
-  createInstance(
+  async createInstance(
     definitionId: string,
     initialContext: Record<string, unknown> = {},
-  ): WorkflowInstance {
+  ): Promise<WorkflowInstance> {
     const definition = this.getDefinition(definitionId);
-    const now = new Date().toISOString();
 
-    /* Copiamos initialContext con "{ ... }" para evitar modificar el objeto original por referencia. */
-    const instance: WorkflowInstance = {
-      id: randomUUID(),
+    /* Clonamos `initialContext` para evitar mutar el objeto de entrada. */
+    const createdDoc = await this.instanceModel.create({
+      _id: randomUUID(),
       definitionId: definition.id,
       definitionVersion: definition.version,
       currentState: definition.initialState,
       context: { ...initialContext },
-      createdAt: now,
-      updatedAt: now,
-    };
+    });
 
-    this.instances.set(instance.id, instance);
-    return instance;
+    return this.toWorkflowInstance(createdDoc);
   }
 
   /**
-   * Obtiene una instancia existente o lanza 404 si el id no corresponde a ninguna.
+   * Busca el documento de instancia en MongoDB o lanza 404 si no existe.
    * @param instanceId Identificador único de la instancia.
-   * @returns La instancia encontrada.
+   * @returns Documento hidratado de `WorkflowInstanceSchemaEntity`.
    */
-  getInstance(instanceId: string): WorkflowInstance {
-    const instance = this.instances.get(instanceId);
-    if (!instance) {
+  private async findInstanceDocOrThrow(
+    instanceId: string,
+  ): Promise<WorkflowInstanceDocument> {
+    const doc = await this.instanceModel.findById(instanceId).exec();
+    if (!doc) {
       throw new NotFoundException(
         `Instancia de flujo no encontrada: ${instanceId}`,
       );
     }
-    return instance;
+    return doc;
   }
 
   /**
-   * Devuelve los campos del formulario que corresponden al estado actual de la instancia.
+   * Consulta una instancia por ID desde MongoDB.
    * @param instanceId Identificador único de la instancia.
-   * @returns Arreglo de campos del paso actual o arreglo vacío si no hay esquema definido.
+   * @returns La instancia encontrada.
    */
-  getCurrentStepSchema(instanceId: string) {
-    const instance = this.getInstance(instanceId);
+  async getInstance(instanceId: string): Promise<WorkflowInstance> {
+    const doc = await this.findInstanceDocOrThrow(instanceId);
+    return this.toWorkflowInstance(doc);
+  }
+
+  /**
+   * Obtiene el esquema de campos del formulario correspondiente al estado actual.
+   * @param instanceId Identificador único de la instancia.
+   * @returns Lista de campos `StepFieldSchema` para el paso actual.
+   */
+  async getCurrentStepSchema(instanceId: string): Promise<StepFieldSchema[]> {
+    const instance = await this.getInstance(instanceId);
     const definition = this.getDefinition(instance.definitionId);
     return definition.stepSchemas?.[instance.currentState] ?? [];
   }
 
   /**
-   * Determina si un estado ya es un estado final según `finalStates` o ausencia de salidas.
-   * @param definition Definición del flujo asociada a la instancia.
+   * Verifica si un estado es terminal (por `finalStates` o por no tener transiciones de salida).
+   * @param definition Definición del flujo.
    * @param stateName Nombre del estado a evaluar.
-   * @returns `true` si el estado es final, `false` en caso contrario.
+   * @returns `true` si es estado final, `false` en caso contrario.
    */
   private isFinalState(
     definition: WorkflowDefinition,
@@ -136,9 +224,9 @@ export class WorkflowEngineService {
   }
 
   /**
-   * Comprueba si un valor coincide con el tipo declarado en `StepFieldSchema`.
-   * @param field Esquema del campo a validar.
-   * @param value Valor recibido en el payload para ese campo.
+   * Valida que un valor coincida con el tipo declarado en `StepFieldSchema`.
+   * @param field Esquema del campo.
+   * @param value Valor recibido en `payload`.
    * @returns `true` si el tipo es válido, `false` si no coincide.
    */
   private isValidFieldType(field: StepFieldSchema, value: unknown): boolean {
@@ -146,7 +234,7 @@ export class WorkflowEngineService {
       case 'text':
         return typeof value === 'string';
       case 'number':
-        /* En JS `typeof NaN` es `'number'`, por eso verificamos `!Number.isNaN`. */
+        /* Evitamos `NaN`, ya que en JavaScript `typeof NaN === 'number'`. */
         return typeof value === 'number' && !Number.isNaN(value);
       case 'boolean':
         return typeof value === 'boolean';
@@ -161,10 +249,10 @@ export class WorkflowEngineService {
   }
 
   /**
-   * Valida los tipos de los campos enviados en `payload` contra el esquema del estado actual.
-   * @param schema Lista de campos esperados para el estado actual.
-   * @param payload Objeto con los datos enviados en el evento.
-   * @returns Lista de mensajes de error por cada campo con tipo inválido.
+   * Revisa los tipos de los campos enviados en `payload` según el esquema del paso actual.
+   * @param schema Campos configurados para el estado actual.
+   * @param payload Datos recibidos en el evento.
+   * @returns Arreglo de errores de tipo encontrados.
    */
   private validatePayloadTypes(
     schema: StepFieldSchema[],
@@ -173,7 +261,6 @@ export class WorkflowEngineService {
     const errors: string[] = [];
 
     for (const field of schema) {
-      /* Solo validamos el tipo si el campo viene presente y no es nulo/indefinido. */
       if (
         Object.prototype.hasOwnProperty.call(payload, field.name) &&
         payload[field.name] !== undefined &&
@@ -192,21 +279,21 @@ export class WorkflowEngineService {
   }
 
   /**
-   * Verifica si un evento puede ejecutarse en la instancia sin cambiar todavía su estado.
+   * Evalúa si una transición es válida en la instancia sin mutar su estado.
    * @param instanceId Identificador único de la instancia.
    * @param event Nombre del evento a evaluar.
-   * @param payload Datos enviados junto con el evento.
-   * @returns Resultado de la evaluación con `allowed`, `reason` opcional y `rule` si aplica.
+   * @param payload Datos enviados en el evento.
+   * @returns Resultado de la evaluación (`allowed`, `reason` y `rule`).
    */
-  evaluateTransition(
+  async evaluateTransition(
     instanceId: string,
     event: WorkflowEventName,
     payload: Record<string, unknown> = {},
-  ): TransitionEvaluation {
-    const instance = this.getInstance(instanceId);
+  ): Promise<TransitionEvaluation> {
+    const instance = await this.getInstance(instanceId);
     const definition = this.getDefinition(instance.definitionId);
 
-    /* Si el estado actual ya es final, bloqueamos cualquier evento nuevo. */
+    /* Bloqueamos cualquier evento si la instancia ya está en un estado final. */
     if (this.isFinalState(definition, instance.currentState)) {
       return {
         allowed: false,
@@ -214,7 +301,7 @@ export class WorkflowEngineService {
       };
     }
 
-    /* Buscamos si existe una transición que parta del estado actual y responda a este evento. */
+    /* Buscamos la regla que aplique para el estado actual y el evento solicitado. */
     const rule = definition.transitions.find(
       (t) => t.from === instance.currentState && t.event === event,
     );
@@ -226,7 +313,7 @@ export class WorkflowEngineService {
       };
     }
 
-    /* Validamos que los campos presentes en `payload` cumplan el tipo de `stepSchemas`. */
+    /* Validamos tipos de datos de los campos definidos en el esquema del paso. */
     const stepSchema = definition.stepSchemas?.[instance.currentState] ?? [];
     const typeErrors = this.validatePayloadTypes(stepSchema, payload);
     if (typeErrors.length > 0) {
@@ -237,10 +324,9 @@ export class WorkflowEngineService {
       };
     }
 
-    /* Combinamos los datos ya guardados en la instancia con los datos nuevos del payload. */
+    /* Unimos el contexto ya persistido con el payload entrante para comprobar requeridos. */
     const mergedData = { ...instance.context, ...payload };
 
-    /* Validamos que todos los campos obligatorios de la regla tengan algún valor útil. */
     if (rule.requiredFields?.length) {
       const missingFields = rule.requiredFields.filter((field) => {
         const value = mergedData[field];
@@ -256,7 +342,7 @@ export class WorkflowEngineService {
       }
     }
 
-    /* Si la regla tiene una función "guard", la ejecutamos para validar condiciones extra. */
+    /* Ejecutamos la guarda de negocio si la regla define una. */
     if (rule.guard && !rule.guard(instance.context, payload)) {
       return {
         allowed: false,
@@ -269,18 +355,23 @@ export class WorkflowEngineService {
   }
 
   /**
-   * Ejecuta el cambio de estado si la transición es válida; si no, lanza error 400.
+   * Valida y ejecuta una transición en MongoDB, guardando el nuevo estado/contexto
+   * y creando el registro de auditoría en `transition_logs`.
    * @param instanceId Identificador único de la instancia.
    * @param event Nombre del evento a despachar.
-   * @param payload Datos enviados en el paso para fusionar en el contexto.
-   * @returns Objeto con la `instance` actualizada y el `log` de auditoría generado.
+   * @param payload Datos enviados en este paso.
+   * @returns Instancia actualizada y log de transición persistido.
    */
-  dispatch(
+  async dispatch(
     instanceId: string,
     event: WorkflowEventName,
     payload: Record<string, unknown> = {},
-  ): { instance: WorkflowInstance; log: TransitionLog } {
-    const evaluation = this.evaluateTransition(instanceId, event, payload);
+  ): Promise<{ instance: WorkflowInstance; log: TransitionLog }> {
+    const evaluation = await this.evaluateTransition(
+      instanceId,
+      event,
+      payload,
+    );
 
     if (!evaluation.allowed || !evaluation.rule) {
       throw new BadRequestException(
@@ -288,39 +379,43 @@ export class WorkflowEngineService {
       );
     }
 
-    const instance = this.getInstance(instanceId);
-    const fromState = instance.currentState;
+    const doc = await this.findInstanceDocOrThrow(instanceId);
+    const fromState = doc.currentState;
     const toState = evaluation.rule.to;
-    const timestamp = new Date().toISOString();
 
-    /* Actualizamos estado, acumulamos datos en el contexto y refrescamos la fecha de cambio. */
-    instance.currentState = toState;
-    instance.context = { ...instance.context, ...payload };
-    instance.updatedAt = timestamp;
+    /* Actualizamos estado y fusionamos el contexto en el documento de la instancia. */
+    doc.currentState = toState;
+    doc.context = { ...(doc.context ?? {}), ...payload };
+    doc.markModified('context'); // Necesario para campos Mixed en Mongoose
+    const savedDoc = await doc.save();
 
-    /* Creamos el registro de auditoría de este movimiento. */
-    const log: TransitionLog = {
-      id: randomUUID(),
-      instanceId: instance.id,
+    /* Persistimos la entrada de auditoría en `transition_logs`. */
+    const createdLogDoc = await this.logModel.create({
+      _id: randomUUID(),
+      instanceId: String(savedDoc._id),
       fromState,
       toState,
       event,
-      payload,
-      timestamp,
+      payload: { ...payload },
+    });
+
+    return {
+      instance: this.toWorkflowInstance(savedDoc),
+      log: this.toTransitionLog(createdLogDoc),
     };
-
-    this.logs.push(log);
-
-    return { instance, log };
   }
 
   /**
-   * Devuelve todo el historial de transiciones de una instancia específica.
+   * Recupera el historial de transiciones de una instancia ordenado cronológicamente.
    * @param instanceId Identificador único de la instancia.
-   * @returns Lista de registros de transición de esa instancia.
+   * @returns Lista de registros `TransitionLog` de la instancia.
    */
-  getHistory(instanceId: string): TransitionLog[] {
-    this.getInstance(instanceId);
-    return this.logs.filter((log) => log.instanceId === instanceId);
+  async getHistory(instanceId: string): Promise<TransitionLog[]> {
+    await this.findInstanceDocOrThrow(instanceId);
+    const logDocs = await this.logModel
+      .find({ instanceId })
+      .sort({ timestamp: 1 })
+      .exec();
+    return logDocs.map((d) => this.toTransitionLog(d));
   }
 }
